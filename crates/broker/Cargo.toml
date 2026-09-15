@@ -1,0 +1,29 @@
+[package]
+name = "relay-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Broker node for the relay message broker"
+
+[[bin]]
+name = "relay-broker"
+path = "src/bin/broker.rs"
+
+[dependencies]
+relay-protocol.workspace = true
+relay-storage.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+relay-client.workspace = true
+tempfile = "3"

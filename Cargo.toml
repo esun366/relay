@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/storage",
+    "crates/broker",
+    "crates/client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+
+[workspace.dependencies]
+relay-protocol = { path = "crates/protocol" }
+relay-storage = { path = "crates/storage" }
+relay-broker = { path = "crates/broker" }
+relay-client = { path = "crates/client" }
+
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
