@@ -7,15 +7,16 @@ consumers read at their own pace and can replay history, and partitions are
 replicated across a cluster of brokers so an acknowledged write survives a
 process dying.
 
-**Status: scaffold.** The full publish/read/replay path works end to end, on one
-broker and across a cluster. Some pieces are deliberately stubbed behind traits
-so they can be swapped without touching anything else — see
-[Extension points](#extension-points).
+**Status: working implementation of system design #2** — each partition has its
+own leader, so writes spread across the cluster and a failure is isolated to the
+partitions the dead broker led. Verified end to end on a real three-broker
+cluster, including SIGKILL and recovery. Pieces that are deliberately stubbed sit
+behind traits — see [Extension points](#extension-points).
 
 ## Quick start
 
 ```bash
-cargo test --workspace          # 33 tests, no cluster needed
+cargo test --workspace          # 43 tests, no cluster needed
 scripts/cluster.sh start        # three brokers on 127.0.0.1:9092-9094
 cargo run --bin relay-demo      # workload exercising every requirement
 scripts/cluster.sh clean        # stop and delete the logs on disk
@@ -88,6 +89,26 @@ A follower that is behind reports where it actually is, and the leader backfills
 it from its own log — driven both by live produces and by a background sync task,
 so a restarted broker catches up even while the cluster is idle.
 
+## The publish path
+
+Design #2's lifecycle, and where each step lives:
+
+| Step | Where |
+|---|---|
+| 1. Determine target partition | client — `Partitioner`, hashes the key |
+| 2. Find the leader for that partition | client — `Client::leader_for`, from cached metadata |
+| 3. Send to the partition leader | client — `Client::call_leader` |
+| 4. Assign the next offset | broker — `PartitionLog::append` |
+| 5. Append to the leader's local log | broker — same call, fsynced before it returns |
+| 6. Replicate to follower replicas | broker — `Replicator::replicate`, pushed concurrently |
+| 7. Wait for the required acks | broker — `Acks::Quorum` waits for a majority |
+| 8. Mark as committed | broker — `Partition::commit_up_to` advances the high watermark |
+| 9. Respond with partition + offset | broker — `Response::Produce` |
+
+A broker that is asked to write a partition it does not lead refuses with
+`NotLeader` **and names the real leader**, so a client with stale metadata
+re-routes instead of writing to the wrong log.
+
 ## Design decisions
 
 **Leadership is computed, not elected.** Every broker derives the same partition
@@ -111,6 +132,15 @@ every replica, so one dead broker out of three is not an outage.
 through two functions in `protocol::codec`, so swapping in bincode is a two-line
 change.
 
+**Topic layout is pushed, never guessed.** Design #2's stated cost is needing
+cluster metadata about which partition has which leader. Leadership itself is
+computed, but a topic's *shape* cannot be — so the broker that receives a
+`CreateTopic` fans the layout out to every peer with `SyncTopic`, and a follower
+that is asked to replicate a topic it has never heard of refuses rather than
+inventing a partition count. A broker that was down at create time is repaired on
+the replication path. Letting a replica guess produced a log that silently could
+not accept the partitions it had invented away.
+
 ## Extension points
 
 Each of these is a trait with a working implementation behind it, so the swap is
@@ -129,7 +159,10 @@ local:
 
 Things that are stubbed or missing, stated plainly rather than hidden:
 
-- **No leader failover.** Covered above.
+- **No leader failover.** Covered above: a partition whose leader dies goes
+  read-only until that broker returns. Followers keep serving reads, and the
+  other partitions are unaffected — which is the failure isolation design #2
+  buys.
 - **Consumer group offsets are in memory** and do not survive a broker restart.
   Consumer *groups* proper (partition assignment across members, rebalancing) are
   not implemented.
@@ -138,9 +171,31 @@ Things that are stubbed or missing, stated plainly rather than hidden:
 - **Idempotency state is in memory** and unbounded — no producer expiry, and it
   is lost on restart.
 - **One in-flight batch per producer per partition** for dedup purposes.
-- **No integration test for the three-broker path yet.** Single-broker behaviour
-  and every unit is covered; cluster replication is exercised by the demo but not
-  yet asserted in CI.
+- **Followers learn the committed point one round late.** A background sync task
+  carries it, so the watermark converges within `replica_sync_interval_ms` when
+  writes stop rather than never.
+
+## Bugs found by testing against a real cluster
+
+Worth keeping in the presentation — each one passed the in-process tests and only
+showed up against three real broker processes:
+
+- **Followers truncated in a healthy cluster.** The background sync task
+  snapshotted the leader's log end; a produce advanced the log before the probe
+  went out, and the stale snapshot made a perfectly current follower look like it
+  had diverged *ahead*. The leader then truncated committed data off a good
+  replica. Divergence is now judged against the leader's log end at decision
+  time.
+- **Long polling always waited the maximum.** The consumer polled every partition
+  and waited for all of them, so a record arriving immediately was withheld until
+  every idle partition timed out. `poll` now sweeps non-blocking first, then
+  returns with the first partition to produce a record.
+- **A retry could double-append.** The idempotency tracker was only updated after
+  the ack check, so a batch that appended but fell short of its quorum was not
+  recognized on retry. It is now recorded at append time, and a retry finishes
+  the replication instead of writing a second copy.
+- **A missed wakeup in the long poll.** `Notify::notified()` does not enroll a
+  waiter until first polled, so an append landing in the gap woke nobody.
 
 ## Running a cluster by hand
 

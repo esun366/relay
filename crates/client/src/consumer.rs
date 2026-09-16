@@ -74,7 +74,9 @@ pub struct Consumer {
 
 impl Consumer {
     pub async fn subscribe(client: Client, topic: &str, config: ConsumerConfig) -> Result<Self> {
-        let metadata = client.metadata().await?;
+        // Always refresh: `from_end` needs live high watermarks, and a cached
+        // view can predate the topic entirely.
+        let metadata = client.refresh_metadata().await?;
         let topic_meta = metadata
             .topics
             .iter()
@@ -127,72 +129,171 @@ impl Consumer {
         }
     }
 
-    /// Fetches from every partition at once, waiting up to `max_wait` for data.
+    /// Fetches from every partition, returning as soon as there is something
+    /// to hand back.
     ///
-    /// Partitions are polled concurrently so one idle partition cannot stall
-    /// the others for the full wait.
+    /// Two phases, and the split matters:
+    ///
+    /// 1. A non-blocking sweep of every partition. When there is a backlog this
+    ///    drains all partitions in one round trip.
+    /// 2. Only if the whole sweep came back empty, park on every partition and
+    ///    return with **the first** one that produces a record.
+    ///
+    /// The naive version - long poll every partition and wait for all of them -
+    /// looks right and is quietly broken: one idle partition holds the whole
+    /// poll open for the full timeout, so a record that arrives immediately is
+    /// not returned until every other partition has timed out. Long polling
+    /// then degrades to "always wait the maximum" on any multi-partition topic.
     pub async fn poll(&mut self) -> Result<Vec<Message>> {
-        let requests: Vec<(PartitionId, Request)> = self
-            .positions
-            .iter()
-            .map(|(partition, offset)| {
-                (
-                    *partition,
-                    Request::Fetch {
-                        topic: self.topic.clone(),
-                        partition: *partition,
-                        offset: *offset,
-                        max_records: self.config.max_records,
-                        max_wait_ms: self.config.max_wait.as_millis() as u64,
-                        isolation: self.config.isolation,
-                    },
-                )
-            })
-            .collect();
+        let partitions: Vec<PartitionId> = {
+            let mut ids: Vec<PartitionId> = self.positions.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        };
 
-        let responses = futures::future::join_all(
-            requests
-                .iter()
-                .map(|(partition, request)| self.client.call_replica(&self.topic, *partition, request)),
-        )
+        let swept = self.fetch_all(&partitions, 0).await?;
+        if !swept.is_empty() {
+            return Ok(swept);
+        }
+
+        if self.config.max_wait.is_zero() {
+            return Ok(Vec::new());
+        }
+        self.fetch_first(&partitions).await
+    }
+
+    /// Phase 1: ask every partition at once with a fixed wait, collecting
+    /// everything that comes back.
+    async fn fetch_all(&mut self, partitions: &[PartitionId], max_wait_ms: u64) -> Result<Vec<Message>> {
+        // Build the requests and clone the handles the futures need, so they
+        // borrow locals rather than `self` - leaving `self` free to be updated
+        // as each response lands.
+        let requests: Vec<(PartitionId, Request)> = partitions
+            .iter()
+            .map(|partition| (*partition, self.fetch_request(*partition, max_wait_ms)))
+            .collect();
+        let client = self.client.clone();
+        let topic = self.topic.clone();
+
+        let responses = futures::future::join_all(requests.iter().map(|(partition, request)| {
+            let client = &client;
+            let topic = topic.as_str();
+            async move { (*partition, client.call_replica(topic, *partition, request).await) }
+        }))
         .await;
 
         let mut messages = Vec::new();
         let mut refresh = false;
+        for (partition, response) in responses {
+            self.absorb(partition, response, &mut messages, &mut refresh)?;
+        }
+        if refresh {
+            let _ = self.client.refresh_metadata().await;
+        }
+        messages.sort_by_key(|m| (m.partition, m.offset));
+        Ok(messages)
+    }
 
-        for ((partition, _), response) in requests.iter().zip(responses) {
-            match response {
-                Ok(Response::Fetch { records, next_offset, .. }) => {
-                    if !records.is_empty() {
-                        self.positions.insert(*partition, next_offset);
-                    }
-                    messages.extend(records.into_iter().map(|stored| Message {
-                        topic: self.topic.clone(),
-                        partition: *partition,
-                        offset: stored.offset,
-                        record: stored.record,
-                    }));
+    /// Phase 2: park on every partition and take the first record to arrive.
+    ///
+    /// The losing futures are dropped, which cancels them mid-request. That is
+    /// safe because the connection layer only returns a socket to its pool
+    /// after a complete exchange.
+    async fn fetch_first(&mut self, partitions: &[PartitionId]) -> Result<Vec<Message>> {
+        let wait = self.config.max_wait.as_millis() as u64;
+        let requests: Vec<(PartitionId, Request)> = partitions
+            .iter()
+            .map(|partition| (*partition, self.fetch_request(*partition, wait)))
+            .collect();
+        let client = self.client.clone();
+        let topic = self.topic.clone();
+
+        let mut pending: Vec<_> = requests
+            .iter()
+            .map(|(partition, request)| {
+                let client = &client;
+                let topic = topic.as_str();
+                Box::pin(async move {
+                    (*partition, client.call_replica(topic, *partition, request).await)
+                })
+            })
+            .collect();
+
+        let mut messages = Vec::new();
+        let mut refresh = false;
+
+        while !pending.is_empty() {
+            let ((partition, response), _index, rest) = futures::future::select_all(pending).await;
+            let mut batch = Vec::new();
+            let absorbed = self.absorb(partition, response, &mut batch, &mut refresh);
+
+            // Positions moved, so the borrow of `self` inside the remaining
+            // futures has ended - take them back for the next round.
+            pending = rest;
+
+            match absorbed {
+                Err(e) => return Err(e),
+                Ok(()) if !batch.is_empty() => {
+                    messages = batch;
+                    break; // dropping `pending` cancels the other long polls
                 }
-                Ok(Response::Error { code, message }) => {
-                    // One unreachable or lagging partition should not fail the
-                    // whole poll - report it and keep the others.
-                    tracing::warn!(topic = %self.topic, partition, ?code, %message, "fetch failed for one partition");
-                    refresh = true;
-                }
-                Ok(other) => return Err(unexpected("fetch", &other)),
-                Err(e) => {
-                    tracing::warn!(topic = %self.topic, partition, error = %e, "fetch failed for one partition");
-                    refresh = true;
-                }
+                Ok(()) => {}
             }
         }
 
         if refresh {
             let _ = self.client.refresh_metadata().await;
         }
-
         messages.sort_by_key(|m| (m.partition, m.offset));
         Ok(messages)
+    }
+
+    fn fetch_request(&self, partition: PartitionId, max_wait_ms: u64) -> Request {
+        Request::Fetch {
+            topic: self.topic.clone(),
+            partition,
+            offset: self.positions.get(&partition).copied().unwrap_or(0),
+            max_records: self.config.max_records,
+            max_wait_ms,
+            isolation: self.config.isolation,
+        }
+    }
+
+    /// Folds one fetch response into the consumer's state.
+    fn absorb(
+        &mut self,
+        partition: PartitionId,
+        response: Result<Response>,
+        messages: &mut Vec<Message>,
+        refresh: &mut bool,
+    ) -> Result<()> {
+        match response {
+            Ok(Response::Fetch { records, next_offset, .. }) => {
+                if !records.is_empty() {
+                    self.positions.insert(partition, next_offset);
+                }
+                messages.extend(records.into_iter().map(|stored| Message {
+                    topic: self.topic.clone(),
+                    partition,
+                    offset: stored.offset,
+                    record: stored.record,
+                }));
+                Ok(())
+            }
+            Ok(Response::Error { code, message }) => {
+                // One lagging or unreachable partition should not fail the
+                // whole poll - note it and keep the others.
+                tracing::warn!(topic = %self.topic, partition, ?code, %message, "fetch failed for one partition");
+                *refresh = true;
+                Ok(())
+            }
+            Ok(other) => Err(unexpected("fetch", &other)),
+            Err(e) => {
+                tracing::warn!(topic = %self.topic, partition, error = %e, "fetch failed for one partition");
+                *refresh = true;
+                Ok(())
+            }
+        }
     }
 
     /// Polls until at least one record arrives or `deadline` passes. Handy in

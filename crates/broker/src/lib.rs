@@ -41,7 +41,7 @@ use tokio::task::JoinHandle;
 use crate::cluster::{Assigner, ClusterState, RoundRobinAssigner, SingleLeaderAssigner};
 use crate::config::{AssignmentStrategy, BrokerConfig};
 use crate::group::GroupOffsets;
-use crate::replication::{NoReplication, PeerReplicator, ReplicationPlan, Replicator};
+use crate::replication::{NoReplication, PeerGroup, PeerReplicator, ReplicationPlan, Replicator};
 use crate::topic::TopicManager;
 
 /// Shared state every request handler sees.
@@ -51,6 +51,8 @@ pub struct BrokerInner {
     pub cluster: Arc<ClusterState>,
     pub topics: Arc<TopicManager>,
     pub replicator: Arc<dyn Replicator>,
+    /// Links to every other broker. `None` for a single-broker cluster.
+    pub peers: Option<Arc<PeerGroup>>,
     pub groups: GroupOffsets,
     pub partitioner: Box<dyn Partitioner>,
 }
@@ -98,15 +100,19 @@ pub async fn start(config: BrokerConfig) -> anyhow::Result<RunningBroker> {
         .cloned()
         .collect();
 
-    let replicator: Arc<dyn Replicator> = if peer_addresses.is_empty() {
-        Arc::new(NoReplication)
+    let peers = if peer_addresses.is_empty() {
+        None
     } else {
-        Arc::new(PeerReplicator::new(
-            config.id,
-            peer_addresses,
+        Some(Arc::new(PeerGroup::new(config.id, peer_addresses)))
+    };
+
+    let replicator: Arc<dyn Replicator> = match peers.as_ref() {
+        None => Arc::new(NoReplication),
+        Some(peers) => Arc::new(PeerReplicator::new(
+            Arc::clone(peers),
             Arc::clone(&topics) as Arc<dyn replication::LogSource>,
             Duration::from_millis(config.replication_timeout_ms),
-        ))
+        )),
     };
 
     let inner = Arc::new(BrokerInner {
@@ -114,6 +120,7 @@ pub async fn start(config: BrokerConfig) -> anyhow::Result<RunningBroker> {
         cluster,
         topics,
         replicator,
+        peers,
         groups: GroupOffsets::new(),
         partitioner: Box::new(DefaultPartitioner::new()),
     });
@@ -161,6 +168,8 @@ async fn replica_sync_loop(broker: Arc<BrokerInner>, mut shutdown: watch::Receiv
                     let plan = ReplicationPlan {
                         topic: partition.topic.clone(),
                         partition: partition.id,
+                        partition_count: partition.partition_count,
+                        replication_factor: partition.replication_factor,
                         leader: broker.config.id,
                         replicas: partition.assignment.replicas.clone(),
                         leader_epoch: partition.assignment.epoch,

@@ -51,6 +51,18 @@ pub enum Request {
 
     ListTopics,
 
+    /// Broker -> broker: make sure this topic exists locally with exactly this
+    /// shape. Idempotent, and never fanned out further, so it cannot loop.
+    ///
+    /// This is the cluster metadata channel. A follower must never guess a
+    /// topic's partition count - guessing produces a log that silently cannot
+    /// accept replication for the partitions it does not know about.
+    SyncTopic {
+        topic: String,
+        partitions: PartitionId,
+        replication_factor: u16,
+    },
+
     /// Append a batch. `partition` is chosen by the client so that it can route
     /// straight to that partition's leader; if `None` the broker partitions on
     /// the first record's key.

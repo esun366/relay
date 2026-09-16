@@ -24,7 +24,10 @@ pub async fn handle(broker: &Arc<BrokerInner>, request: Request) -> Response {
         Request::Metadata { topic } => metadata(broker, topic.as_deref()),
         Request::ListTopics => Response::Topics(topic_metadata(broker, None)),
         Request::CreateTopic { topic, partitions, replication_factor } => {
-            create_topic(broker, &topic, partitions, replication_factor)
+            create_topic(broker, &topic, partitions, replication_factor).await
+        }
+        Request::SyncTopic { topic, partitions, replication_factor } => {
+            sync_topic(broker, &topic, partitions, replication_factor)
         }
         Request::Produce { topic, partition, acks, batch } => {
             produce(broker, &topic, partition, acks, batch).await
@@ -118,13 +121,30 @@ async fn produce(
                     topic = %topic_name, partition = partition_id, producer_id, base_sequence,
                     "recognized a duplicate batch; not appending"
                 );
-                return Response::Produce {
-                    topic: topic_name.to_string(),
-                    partition: partition_id,
+                // The batch is already in our log. If it was committed, answer
+                // with the offsets from the original append. If the first
+                // attempt appended but failed to reach a quorum, finish that
+                // job now - appending a second copy would be exactly the
+                // duplicate order idempotency exists to prevent.
+                if partition.log.high_watermark() > last_offset {
+                    return Response::Produce {
+                        topic: topic_name.to_string(),
+                        partition: partition_id,
+                        base_offset,
+                        last_offset,
+                        duplicate: true,
+                    };
+                }
+                return recommit(
+                    broker,
+                    &partition,
+                    topic_name,
+                    partition_id,
                     base_offset,
                     last_offset,
-                    duplicate: true,
-                };
+                    acks,
+                )
+                .await;
             }
             Verdict::OutOfOrder { expected } => {
                 return Response::error(
@@ -139,6 +159,17 @@ async fn produce(
         Ok(offsets) => offsets,
         Err(e) => return Response::error(ErrorCode::StorageFailure, e.to_string()),
     };
+
+    // Record the append as soon as it is in the log, *before* the ack check.
+    // If replication then falls short of the quorum, the client retries - and
+    // this entry is what makes that retry recognizable. Recording it only on
+    // full success would let the retry append a second copy of a batch that is
+    // already sitting in the log.
+    if let (Some(producer_id), Some(base_sequence)) = (batch.producer_id, batch.base_sequence) {
+        partition
+            .idempotence
+            .commit(producer_id, base_sequence, batch.len(), base_offset, last_offset);
+    }
 
     let appended: Vec<StoredRecord> = batch
         .records
@@ -176,18 +207,60 @@ async fn produce(
         partition.commit_up_to(last_offset + 1);
     }
 
-    if let (Some(producer_id), Some(base_sequence)) = (batch.producer_id, batch.base_sequence) {
-        partition
-            .idempotence
-            .commit(producer_id, base_sequence, batch.len(), base_offset, last_offset);
-    }
-
     Response::Produce {
         topic: topic_name.to_string(),
         partition: partition_id,
         base_offset,
         last_offset,
         duplicate: false,
+    }
+}
+
+/// Finishes a batch that was appended but never committed, because its first
+/// attempt fell short of the required acks.
+///
+/// Re-replicates the exact range already in the log rather than appending
+/// anything new, so a retry can complete a half-finished write without ever
+/// producing a second copy.
+#[allow(clippy::too_many_arguments)]
+async fn recommit(
+    broker: &Arc<BrokerInner>,
+    partition: &Arc<Partition>,
+    topic_name: &str,
+    partition_id: PartitionId,
+    base_offset: Offset,
+    last_offset: Offset,
+    acks: Acks,
+) -> Response {
+    let count = (last_offset - base_offset + 1) as usize;
+    let records = match partition.log.read(base_offset, count) {
+        Ok(records) => records,
+        Err(e) => return Response::error(ErrorCode::StorageFailure, e.to_string()),
+    };
+
+    let plan = plan_for(partition, base_offset, broker.config.id);
+    let required = required_acks(acks, &partition.assignment);
+    let acked = broker.replicator.replicate(&plan, &records).await;
+
+    if acked < required {
+        return Response::error(
+            ErrorCode::NotEnoughReplicas,
+            format!("{acked} of {required} required replicas acknowledged on retry"),
+        );
+    }
+
+    tracing::debug!(
+        topic = %topic_name, partition = partition_id, base_offset, last_offset,
+        "completed replication for a batch that was appended but uncommitted"
+    );
+    partition.commit_up_to(last_offset + 1);
+
+    Response::Produce {
+        topic: topic_name.to_string(),
+        partition: partition_id,
+        base_offset,
+        last_offset,
+        duplicate: true,
     }
 }
 
@@ -213,6 +286,8 @@ fn plan_for(partition: &Arc<Partition>, base_offset: Offset, leader: relay_proto
     ReplicationPlan {
         topic: partition.topic.clone(),
         partition: partition.id,
+        partition_count: partition.partition_count,
+        replication_factor: partition.replication_factor,
         leader,
         replicas: partition.assignment.replicas.clone(),
         leader_epoch: partition.assignment.epoch,
@@ -290,11 +365,16 @@ fn replicate(
     records: Vec<StoredRecord>,
     high_watermark: Offset,
 ) -> Response {
-    // A follower may receive replicated data for a topic it has never heard of
-    // - it was created while this broker was down.
-    let topic = match broker.topics.get_or_create(topic_name) {
-        Ok(topic) => topic,
-        Err(e) => return topic_error(e),
+    // A follower may receive replicated data for a topic it has never heard of,
+    // because it was down when the topic was created. It must NOT auto-create:
+    // it does not know the partition count, and a wrong guess produces a log
+    // that silently cannot accept the partitions it invented away. Refusing
+    // makes the leader send the real layout first.
+    let Some(topic) = broker.topics.get(topic_name) else {
+        return Response::error(
+            ErrorCode::UnknownTopic,
+            format!("broker {} does not have topic '{topic_name}' yet", broker.config.id),
+        );
     };
     let Some(partition) = topic.partition(partition_id).cloned() else {
         return Response::error(
@@ -357,13 +437,63 @@ fn truncate(
 
 // -------------------------------------------------------------- metadata
 
-fn create_topic(
+/// Client-facing topic creation.
+///
+/// The broker that receives this acts as the coordinator for the request: it
+/// creates the topic locally, then pushes the layout to every peer. Without the
+/// fan-out, other brokers would only learn of the topic when replication
+/// reached them - and would have to guess its partition count, which is the one
+/// thing a replica must never do.
+///
+/// The fan-out is best effort. A broker that is down misses it and is repaired
+/// on the replication path (`teach_topic`), so an unreachable peer does not
+/// fail the create.
+async fn create_topic(
     broker: &Arc<BrokerInner>,
     name: &str,
     partitions: PartitionId,
     replication_factor: u16,
 ) -> Response {
-    match broker.topics.create(name, partitions, replication_factor) {
+    if let Err(e) = broker.topics.create(name, partitions, replication_factor) {
+        return topic_error(e);
+    }
+
+    if let Some(peers) = broker.peers.as_ref() {
+        let request = Request::SyncTopic {
+            topic: name.to_string(),
+            partitions,
+            replication_factor,
+        };
+        for (peer, result) in peers.broadcast(&request).await {
+            match result {
+                Ok(Response::Ok) => {}
+                Ok(Response::Error { code, message }) => {
+                    tracing::warn!(peer, ?code, %message, topic = %name, "peer refused the topic layout");
+                }
+                Ok(other) => {
+                    tracing::warn!(peer, response = ?other, topic = %name, "unexpected reply to a topic sync");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        peer, error = %e, topic = %name,
+                        "peer unreachable during topic creation; it will be repaired when replication reaches it"
+                    );
+                }
+            }
+        }
+    }
+
+    Response::Ok
+}
+
+/// Peer-to-peer topic creation. Idempotent, and never fanned out further.
+fn sync_topic(
+    broker: &Arc<BrokerInner>,
+    name: &str,
+    partitions: PartitionId,
+    replication_factor: u16,
+) -> Response {
+    match broker.topics.ensure(name, partitions, replication_factor) {
         Ok(_) => Response::Ok,
         Err(e) => topic_error(e),
     }
@@ -421,6 +551,7 @@ fn topic_error(error: TopicError) -> Response {
         TopicError::UnknownTopic(_) => ErrorCode::UnknownTopic,
         TopicError::UnknownPartition { .. } => ErrorCode::UnknownPartition,
         TopicError::AlreadyExists(_) => ErrorCode::TopicAlreadyExists,
+        TopicError::ShapeConflict { .. } => ErrorCode::InvalidRequest,
         TopicError::NoPartitions => ErrorCode::InvalidRequest,
         TopicError::Storage(_) | TopicError::Io(_) => ErrorCode::StorageFailure,
     };

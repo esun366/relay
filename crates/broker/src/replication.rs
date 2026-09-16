@@ -24,7 +24,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use relay_protocol::{BrokerId, ConnectionPool, Offset, PartitionId, Request, Response, StoredRecord};
+use relay_protocol::{
+    BrokerId, ConnectionError, ConnectionPool, ErrorCode, Offset, PartitionId, Request, Response,
+    StoredRecord,
+};
 
 /// How many push/backfill rounds a single follower gets before the leader gives
 /// up for this cycle. The background task will try again shortly.
@@ -43,6 +46,10 @@ pub trait LogSource: Send + Sync + fmt::Debug {
 pub struct ReplicationPlan {
     pub topic: String,
     pub partition: PartitionId,
+    /// The topic's full shape, so a follower that is missing the topic can be
+    /// told how to build it rather than guessing.
+    pub partition_count: PartitionId,
+    pub replication_factor: u16,
     pub leader: BrokerId,
     pub replicas: Vec<BrokerId>,
     pub leader_epoch: u64,
@@ -102,36 +109,81 @@ impl PeerLink {
     }
 }
 
+/// Every peer broker, shared by replication and by administrative fan-out.
+///
+/// Topic creation and replication both need to reach the same set of brokers
+/// over the same connections, so the link pool lives here rather than inside
+/// the replicator.
+#[derive(Debug)]
+pub struct PeerGroup {
+    local: BrokerId,
+    links: HashMap<BrokerId, Arc<PeerLink>>,
+}
+
+impl PeerGroup {
+    pub fn new(local: BrokerId, peers: HashMap<BrokerId, String>) -> Self {
+        Self {
+            local,
+            links: peers
+                .into_iter()
+                .map(|(id, addr)| (id, Arc::new(PeerLink::new(id, addr))))
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    pub fn local(&self) -> BrokerId {
+        self.local
+    }
+
+    /// Links to the replicas of one partition, excluding ourselves.
+    pub fn followers(&self, replicas: &[BrokerId]) -> Vec<Arc<PeerLink>> {
+        replicas
+            .iter()
+            .filter(|id| **id != self.local)
+            .filter_map(|id| self.links.get(id).cloned())
+            .collect()
+    }
+
+    /// Sends the same request to every peer, concurrently. Best effort: an
+    /// unreachable broker is reported, not retried here.
+    pub async fn broadcast(&self, request: &Request) -> Vec<(BrokerId, Result<Response, ConnectionError>)> {
+        let calls = self.links.values().map(|link| async move {
+            (link.id, link.call(request).await)
+        });
+        futures::future::join_all(calls).await
+    }
+}
+
 /// Real replication across a cluster.
 #[derive(Debug)]
 pub struct PeerReplicator {
-    local: BrokerId,
-    peers: HashMap<BrokerId, Arc<PeerLink>>,
+    peers: Arc<PeerGroup>,
     source: Arc<dyn LogSource>,
     ack_timeout: Duration,
     max_catchup_records: usize,
     /// Last known log end per (topic, partition, follower). Learned from every
     /// reply, so there is no separate heartbeat.
     progress: Mutex<HashMap<(String, PartitionId, BrokerId), Offset>>,
+    /// Highest watermark we have told each follower about. Followers learn the
+    /// committed point only from what the leader sends them, so when writes
+    /// stop, the last commit has to be carried by the sync task or the
+    /// follower's watermark stays behind forever.
+    watermark_sent: Mutex<HashMap<(String, PartitionId, BrokerId), Offset>>,
 }
 
 impl PeerReplicator {
-    pub fn new(
-        local: BrokerId,
-        peers: HashMap<BrokerId, String>,
-        source: Arc<dyn LogSource>,
-        ack_timeout: Duration,
-    ) -> Self {
+    pub fn new(peers: Arc<PeerGroup>, source: Arc<dyn LogSource>, ack_timeout: Duration) -> Self {
         Self {
-            local,
-            peers: peers
-                .into_iter()
-                .map(|(id, addr)| (id, Arc::new(PeerLink::new(id, addr))))
-                .collect(),
+            peers,
             source,
             ack_timeout,
             max_catchup_records: 512,
             progress: Mutex::new(HashMap::new()),
+            watermark_sent: Mutex::new(HashMap::new()),
         }
     }
 
@@ -148,6 +200,21 @@ impl PeerReplicator {
             .expect("progress mutex poisoned")
             .get(&(topic.to_string(), partition, follower))
             .copied()
+    }
+
+    fn note_watermark_sent(&self, topic: &str, partition: PartitionId, follower: BrokerId, hw: Offset) {
+        let mut sent = self.watermark_sent.lock().expect("watermark mutex poisoned");
+        let entry = sent.entry((topic.to_string(), partition, follower)).or_insert(0);
+        *entry = (*entry).max(hw);
+    }
+
+    fn watermark_sent_to(&self, topic: &str, partition: PartitionId, follower: BrokerId) -> Offset {
+        self.watermark_sent
+            .lock()
+            .expect("watermark mutex poisoned")
+            .get(&(topic.to_string(), partition, follower))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Drives one follower to `target`, handling both the behind and ahead
@@ -167,6 +234,8 @@ impl PeerReplicator {
                 high_watermark: plan.high_watermark,
             };
 
+            self.note_watermark_sent(&plan.topic, plan.partition, link.id, plan.high_watermark);
+
             match link.call(&request).await {
                 Ok(Response::ReplicateAck { follower_log_end }) => {
                     self.note_progress(&plan.topic, plan.partition, link.id, follower_log_end);
@@ -183,30 +252,58 @@ impl PeerReplicator {
 
                 Ok(Response::ReplicateMismatch { follower_log_end }) => {
                     self.note_progress(&plan.topic, plan.partition, link.id, follower_log_end);
-                    if follower_log_end < base {
-                        // Behind: rewind and backfill the gap from our log.
+
+                    // `base` may be stale: the background sync task snapshots
+                    // the log end, and a produce can advance the log before the
+                    // probe goes out. A follower that is ahead of that snapshot
+                    // is perfectly healthy, so divergence must be judged
+                    // against the leader's log end *right now*, not against the
+                    // offset this call happened to start from. Getting this
+                    // wrong truncates committed data off a good replica.
+                    let leader_log_end = self
+                        .source
+                        .log_end_offset(&plan.topic, plan.partition)
+                        .unwrap_or(plan.leader_log_end);
+
+                    if follower_log_end > leader_log_end {
+                        // Genuinely ahead of everything the leader holds: it
+                        // kept writes from an earlier leader that were never
+                        // committed here. Roll it back.
+                        tracing::warn!(
+                            topic = %plan.topic, partition = plan.partition, follower = link.id,
+                            follower_log_end, leader_log_end,
+                            "follower diverged ahead of the leader; truncating it"
+                        );
+                        let truncate = Request::Truncate {
+                            topic: plan.topic.clone(),
+                            partition: plan.partition,
+                            offset: leader_log_end,
+                            leader_epoch: plan.leader_epoch,
+                        };
+                        if link.call(&truncate).await.is_err() {
+                            return false;
+                        }
+                        base = leader_log_end;
+                        payload = Vec::new();
+                    } else if follower_log_end >= target {
+                        // It already holds everything this call set out to
+                        // deliver; we were just starting from a stale offset.
+                        return true;
+                    } else {
+                        // Behind: resume from wherever it actually is.
                         base = follower_log_end;
                         match self.next_chunk(plan, base) {
                             Some(chunk) if !chunk.is_empty() => payload = chunk,
                             _ => return false,
                         }
-                    } else {
-                        // Ahead: it holds records we never committed. Roll it
-                        // back to where we are and resend.
-                        let truncate = Request::Truncate {
-                            topic: plan.topic.clone(),
-                            partition: plan.partition,
-                            offset: base,
-                            leader_epoch: plan.leader_epoch,
-                        };
-                        tracing::warn!(
-                            topic = %plan.topic, partition = plan.partition, follower = link.id,
-                            follower_log_end, leader_offset = base,
-                            "follower diverged ahead of the leader; truncating it"
-                        );
-                        if link.call(&truncate).await.is_err() {
-                            return false;
-                        }
+                    }
+                }
+
+                // The follower has never heard of this topic (it was down when
+                // the topic was created). Give it the layout, then retry.
+                Ok(Response::Error { code: ErrorCode::UnknownTopic | ErrorCode::UnknownPartition, .. }) => {
+                    if !self.teach_topic(link, plan).await {
+                        return false;
                     }
                 }
 
@@ -231,11 +328,22 @@ impl PeerReplicator {
     }
 
     fn follower_links(&self, plan: &ReplicationPlan) -> Vec<Arc<PeerLink>> {
-        plan.replicas
-            .iter()
-            .filter(|id| **id != self.local)
-            .filter_map(|id| self.peers.get(id).cloned())
-            .collect()
+        self.peers.followers(&plan.replicas)
+    }
+
+    /// Teaches a follower a topic it does not know about yet - it was down when
+    /// the topic was created. Returns true if the follower now has it.
+    async fn teach_topic(&self, link: &PeerLink, plan: &ReplicationPlan) -> bool {
+        let request = Request::SyncTopic {
+            topic: plan.topic.clone(),
+            partitions: plan.partition_count,
+            replication_factor: plan.replication_factor,
+        };
+        tracing::info!(
+            follower = link.id, topic = %plan.topic, partitions = plan.partition_count,
+            "follower is missing the topic; sending its layout"
+        );
+        matches!(link.call(&request).await, Ok(Response::Ok))
     }
 }
 
@@ -275,15 +383,25 @@ impl Replicator for PeerReplicator {
         }
 
         let probes = links.iter().filter_map(|link| {
-            // Skip followers we already believe are caught up; the next real
-            // produce will keep them honest.
-            match self.progress_of(&plan.topic, plan.partition, link.id) {
-                Some(offset) if offset >= plan.leader_log_end => None,
-                // An empty batch at the leader's log end is a probe: a caught-up
-                // follower acks it, a lagging one answers with a mismatch that
-                // tells us exactly where it is.
-                _ => Some(self.drive(link, plan, plan.leader_log_end, &[])),
+            let caught_up = self
+                .progress_of(&plan.topic, plan.partition, link.id)
+                .is_some_and(|offset| offset >= plan.leader_log_end);
+            // A follower can hold every record and still not know they are
+            // committed, because the watermark only travels on a Replicate. If
+            // we skipped purely on log position, the final batch before the
+            // workload went quiet would stay uncommitted on the followers
+            // forever - and a ReadCommitted consumer served by one would never
+            // see it.
+            let watermark_known =
+                self.watermark_sent_to(&plan.topic, plan.partition, link.id) >= plan.high_watermark;
+
+            if caught_up && watermark_known {
+                return None;
             }
+            // An empty batch at the leader's log end is a probe: a caught-up
+            // follower acks it (and picks up the watermark), a lagging one
+            // answers with a mismatch that says exactly where it is.
+            Some(self.drive(link, plan, plan.leader_log_end, &[]))
         });
 
         let _ = tokio::time::timeout(self.ack_timeout, futures::future::join_all(probes)).await;

@@ -92,7 +92,7 @@ async fn setup_topic(client: &Client, args: &Args) -> anyhow::Result<()> {
 async fn show_leadership(client: &Client, topic: &str) -> anyhow::Result<()> {
     heading("Partition leadership");
     println!("  Each partition has its own leader, so writes spread across the cluster.");
-    let metadata = client.metadata().await?;
+    let metadata = client.refresh_metadata().await?;
     let Some(topic_meta) = metadata.topics.iter().find(|t| t.name == topic) else {
         return Ok(());
     };
@@ -298,25 +298,50 @@ async fn long_poll(client: &Client, args: &Args) -> anyhow::Result<()> {
 
 async fn durability_report(client: &Client, args: &Args) -> anyhow::Result<()> {
     heading("Replication state");
-    let metadata = client.metadata().await?;
+
+    // Only a partition's leader tracks which replicas are caught up, so asking
+    // one broker for the whole picture under-reports every partition it does
+    // not lead. Ask each leader about its own partitions instead.
+    let metadata = client.refresh_metadata().await?;
     let Some(topic) = metadata.topics.iter().find(|t| t.name == args.topic) else {
         return Ok(());
     };
 
+    let mut authoritative: BTreeMap<u32, relay_protocol::api::PartitionMetadata> = BTreeMap::new();
+    for broker in &metadata.brokers {
+        let connection = relay_protocol::Connection::new(&broker.addr);
+        let Ok(Response::Metadata(view)) = connection
+            .call(&Request::Metadata { topic: Some(args.topic.clone()) })
+            .await
+        else {
+            continue;
+        };
+        let Some(view_topic) = view.topics.iter().find(|t| t.name == args.topic) else {
+            continue;
+        };
+        for partition in &view_topic.partitions {
+            if partition.leader == broker.id {
+                authoritative.insert(partition.id, partition.clone());
+            }
+        }
+    }
+
     println!("  partition  leader  replicas     in-sync      committed  log-end");
     for partition in &topic.partitions {
+        let view = authoritative.get(&partition.id).unwrap_or(partition);
         println!(
             "  {:<9}  {:<6}  {:<11}  {:<11}  {:<9}  {}",
-            partition.id,
-            partition.leader,
-            format!("{:?}", partition.replicas),
-            format!("{:?}", partition.in_sync_replicas),
-            partition.high_watermark,
-            partition.log_end_offset,
+            view.id,
+            view.leader,
+            format!("{:?}", view.replicas),
+            format!("{:?}", view.in_sync_replicas),
+            view.high_watermark,
+            view.log_end_offset,
         );
     }
     println!("  'committed' is the high watermark: records at or below it are on a quorum");
     println!("  of replicas and survive the loss of the leader.");
+    println!("  in-sync is reported by each partition's own leader - only the leader tracks it.");
     Ok(())
 }
 

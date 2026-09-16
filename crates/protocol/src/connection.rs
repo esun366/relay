@@ -59,40 +59,50 @@ impl Connection {
     }
 
     /// Sends a request and waits for its response.
+    ///
+    /// Cancel-safe: the socket is *moved out* of the cache for the duration of
+    /// the exchange and only put back after a complete response. If the caller
+    /// drops this future partway - which a consumer racing several long polls
+    /// does routinely - the socket is dropped with it rather than being handed
+    /// to the next caller with an unread response still in flight.
     pub async fn call(&self, request: &Request) -> Result<Response, ConnectionError> {
         let mut guard = self.stream.lock().await;
         let mut last_error = None;
 
-        for attempt in 0..2 {
-            if guard.is_none() {
-                let stream = TcpStream::connect(&self.addr)
-                    .await
-                    .map_err(|source| ConnectionError::Connect {
-                        addr: self.addr.clone(),
-                        source,
+        for _ in 0..2 {
+            let mut stream = match guard.take() {
+                Some(stream) => stream,
+                None => {
+                    let stream = TcpStream::connect(&self.addr).await.map_err(|source| {
+                        ConnectionError::Connect {
+                            addr: self.addr.clone(),
+                            source,
+                        }
                     })?;
-                let _ = stream.set_nodelay(true);
-                *guard = Some(stream);
-            }
+                    let _ = stream.set_nodelay(true);
+                    stream
+                }
+            };
 
-            let stream = guard.as_mut().expect("connected just above");
-            match Self::exchange(stream, request).await {
-                Ok(Some(response)) => return Ok(response),
+            match Self::exchange(&mut stream, request).await {
+                Ok(Some(response)) => {
+                    *guard = Some(stream);
+                    return Ok(response);
+                }
+                // In both failure cases `stream` is dropped here, so nothing
+                // half-used is ever cached.
                 Ok(None) => {
-                    *guard = None;
                     last_error = Some(ConnectionError::Closed {
                         addr: self.addr.clone(),
                     });
                 }
                 Err(source) => {
-                    *guard = None;
                     last_error = Some(ConnectionError::Protocol {
                         addr: self.addr.clone(),
                         source,
                     });
                 }
             }
-            let _ = attempt;
         }
 
         Err(last_error.expect("loop records an error before falling through"))
@@ -151,6 +161,9 @@ impl ConnectionPool {
         &self.addr
     }
 
+    /// Cancel-safe, like [`Connection::call`]: a connection is only returned to
+    /// the pool once its exchange has completed. Drop this future mid-request
+    /// and the connection is discarded rather than pooled.
     pub async fn call(&self, request: &Request) -> Result<Response, ConnectionError> {
         let connection = self.checkout();
         let result = connection.call(request).await;

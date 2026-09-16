@@ -262,6 +262,47 @@ async fn acknowledged_records_survive_a_restart() {
     broker.shutdown().await;
 }
 
+/// Regression: a long poll must return as soon as ANY partition has data.
+///
+/// The bug this guards against polled every partition and waited for all of
+/// them, so one record arriving instantly was withheld until every other
+/// partition timed out - long polling silently became "always wait the
+/// maximum" on any topic with more than one partition.
+#[tokio::test]
+async fn a_long_poll_returns_as_soon_as_any_partition_has_data() {
+    let broker = relay_broker::start(single_broker(None)).await.unwrap();
+    let client = Client::connect(vec![broker.addr.to_string()]).await.unwrap();
+    client.create_topic("orders", 8, 1).await.unwrap();
+
+    let mut consumer = Consumer::subscribe(
+        client.clone(),
+        "orders",
+        ConsumerConfig { max_wait: Duration::from_secs(10), ..ConsumerConfig::default() },
+    )
+    .await
+    .unwrap();
+
+    let producer = Producer::new(client, ProducerConfig::default());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // One record, so seven of the eight partitions stay empty and would
+        // each hold the poll open for the full ten seconds.
+        producer.send_now("orders", Record::with_key("ACCT-1", "late order")).await.unwrap();
+    });
+
+    let started = std::time::Instant::now();
+    let messages = consumer.poll().await.unwrap();
+    let waited = started.elapsed();
+
+    assert_eq!(messages.len(), 1);
+    assert!(
+        waited < Duration::from_secs(2),
+        "the poll should return on the first record, not wait for the idle partitions (took {waited:?})"
+    );
+
+    broker.shutdown().await;
+}
+
 async fn drain(consumer: &mut Consumer) -> usize {
     let mut total = 0;
     loop {

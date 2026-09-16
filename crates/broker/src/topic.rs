@@ -24,6 +24,12 @@ pub enum TopicError {
     UnknownPartition { topic: String, partition: PartitionId },
     #[error("topic '{0}' already exists")]
     AlreadyExists(String),
+    #[error("topic '{topic}' exists here with {have} partitions but the cluster says {want}")]
+    ShapeConflict {
+        topic: String,
+        have: PartitionId,
+        want: PartitionId,
+    },
     #[error("a topic needs at least one partition")]
     NoPartitions,
     #[error(transparent)]
@@ -38,6 +44,10 @@ pub type Result<T> = std::result::Result<T, TopicError>;
 pub struct Partition {
     pub topic: String,
     pub id: PartitionId,
+    /// The owning topic's shape. Carried here so the leader can tell a follower
+    /// that is missing the topic how to build it.
+    pub partition_count: PartitionId,
+    pub replication_factor: u16,
     pub assignment: PartitionAssignment,
     pub log: Box<dyn PartitionLog>,
     pub idempotence: IdempotenceTracker,
@@ -97,11 +107,17 @@ impl Partition {
         }
         let deadline = tokio::time::Instant::now() + max_wait;
         loop {
-            // Register *before* re-checking the log. If we checked first, an
-            // append landing in between would notify nobody and we would sleep
-            // through data that is already there.
+            // Register as a waiter *before* re-checking the log, so an append
+            // landing between the check and the sleep still wakes us.
+            //
+            // `notified()` alone is not enough: the future does not enroll
+            // until it is first polled, and `notify_waiters()` only wakes
+            // already-enrolled waiters. `enable()` enrolls it now. Without
+            // this, a consumer parked on an empty partition sleeps through the
+            // very append it was waiting for and only returns on timeout.
             let notified = self.appended.notified();
             tokio::pin!(notified);
+            notified.as_mut().enable();
 
             if self.visible_end(isolation) > from {
                 return;
@@ -240,6 +256,32 @@ impl TopicManager {
         }
     }
 
+    /// Creates `name` if it is missing, and verifies the shape if it is not.
+    ///
+    /// This is what a peer's `SyncTopic` lands on. It must be idempotent: the
+    /// same fan-out may arrive twice, and a broker that already built the topic
+    /// from its own manifest must not rebuild it.
+    pub fn ensure(&self, name: &str, partitions: PartitionId, replication_factor: u16) -> Result<Arc<Topic>> {
+        if let Some(existing) = self.get(name) {
+            if existing.partition_count() != partitions {
+                return Err(TopicError::ShapeConflict {
+                    topic: name.to_string(),
+                    have: existing.partition_count(),
+                    want: partitions,
+                });
+            }
+            return Ok(existing);
+        }
+        match self.create(name, partitions, replication_factor) {
+            // Another connection created it while we were building - fine, as
+            // long as the shape agrees.
+            Err(TopicError::AlreadyExists(_)) => self
+                .get(name)
+                .ok_or_else(|| TopicError::UnknownTopic(name.to_string())),
+            other => other,
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<Topic>> {
         self.topics.read().expect("topics lock poisoned").get(name).cloned()
     }
@@ -282,6 +324,8 @@ impl TopicManager {
             built.push(Arc::new(Partition {
                 topic: name.to_string(),
                 id,
+                partition_count: partitions,
+                replication_factor,
                 assignment,
                 log,
                 idempotence: IdempotenceTracker::new(),
